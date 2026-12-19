@@ -4,9 +4,14 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coredns/coredns/plugin"
+	"github.com/coredns/coredns/plugin/pkg/dnstest"
+	"github.com/coredns/coredns/plugin/test"
+	"github.com/miekg/dns"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -250,13 +255,40 @@ func TestResourceExtraction(t *testing.T) {
 	}
 }
 
-func TestInitialSyncFailure(t *testing.T) {
-	s, clients := fakeSource(t)
-	clients.kube.PrependReactor("list", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
-		return true, nil, fmt.Errorf("API unavailable")
-	})
-	if err := s.start(50 * time.Millisecond); err == nil {
-		t.Fatal("expected initial cache synchronization to fail")
+func TestInitialSyncRecovery(t *testing.T) {
+	s, clients := fakeSource(t,
+		ingressObject("app", []string{"app.example.org"}, []string{"192.0.2.1"}),
+		gatewayObject("gateway", []string{"gateway.example.org"}, []string{"192.0.2.2"}),
+	)
+	var available atomic.Bool
+	unavailable := func(clienttesting.Action) (bool, runtime.Object, error) {
+		if !available.Load() {
+			return true, nil, fmt.Errorf("API unavailable")
+		}
+		return false, nil, nil
+	}
+	clients.kube.PrependReactor("list", "*", unavailable)
+	clients.gateways.PrependReactor("list", "*", unavailable)
+	if err := s.start(50 * time.Millisecond); err != nil {
+		t.Fatalf("API outage prevented startup: %v", err)
+	}
+	if s.hasSynced() {
+		t.Fatal("cache reported synchronized while API was unavailable")
+	}
+	g := &gateway{source: s, ttl: 60, zones: plugin.Zones{"example.org."}}
+	r := new(dns.Msg)
+	r.SetQuestion("app.example.org.", dns.TypeA)
+	w := dnstest.NewRecorder(&test.ResponseWriter{})
+	if code, err := g.ServeDNS(context.Background(), w, r); err != nil || code != dns.RcodeServerFailure || w.Msg != nil {
+		t.Fatalf("expected SERVFAIL until initial sync; got code=%d, err=%v, reply=%v", code, err, w.Msg)
+	}
+	available.Store(true)
+	eventually(t, s.hasSynced)
+	for _, name := range []string{"app.example.org.", "gateway.example.org."} {
+		m := query(t, g, name, dns.TypeA)
+		if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 {
+			t.Fatalf("cache did not recover without restarting: %s", m)
+		}
 	}
 }
 

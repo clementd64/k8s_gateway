@@ -31,6 +31,9 @@ func (g *gateway) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg
 	if q.Qclass != dns.ClassINET || zone == "" {
 		return plugin.NextOrFailure(g.Name(), g.Next, ctx, w, r)
 	}
+	if !g.source.hasSynced() {
+		return dns.RcodeServerFailure, nil
+	}
 
 	reply := new(dns.Msg)
 	reply.SetReply(r)

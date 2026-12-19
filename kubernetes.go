@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	clog "github.com/coredns/coredns/plugin/pkg/log"
 	"github.com/miekg/dns"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/client-go/informers"
@@ -17,6 +18,8 @@ import (
 	gatewayclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 	gatewayinformers "sigs.k8s.io/gateway-api/pkg/client/informers/externalversions"
 )
+
+var log = clog.NewWithPlugin("k8s_gateway")
 
 type informerFactory interface {
 	StartWithContext(context.Context)
@@ -64,11 +67,20 @@ func (s *source) start(timeout time.Duration) error {
 	defer syncCancel()
 	for _, factory := range s.factories {
 		if err := factory.WaitForCacheSyncWithContext(syncCtx).AsError(); err != nil {
-			s.stop()
-			return fmt.Errorf("initial cache sync failed (check API availability, CRDs, and list/watch permissions): %w", err)
+			log.Warningf("Initial Kubernetes cache sync failed; continuing startup and retrying in the background: %v", err)
+			return nil
 		}
 	}
 	return nil
+}
+
+func (s *source) hasSynced() bool {
+	for _, informer := range s.informers {
+		if !informer.HasSynced() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *source) stop() error {
